@@ -1,0 +1,30 @@
+[package]
+name = "chalarmo"
+version = "0.1.0"
+edition = "2021"
+description = "A small, fast app for setting up and managing alarms"
+license = "MIT"
+repository = "https://github.com/KamiKitsune420/chalarmo"
+readme = "README.md"
+
+[dependencies]
+# Native GUI via wxWidgets (statically linked -> single self-contained exe).
+wxdragon = "0.9"
+# Audio playback. Decodes the embedded alarm sounds from an in-memory cursor.
+rodio = "0.20"
+
+[features]
+# Screen-reader / TTS output via PRISM. Off by default so the project builds
+# before the prism SDK is downloaded; turn on with `--features speech` once the
+# SDK is in place (see README -> Speech output).
+default = []
+speech = []
+
+# Small-binary release profile: this is an alarm app, not a compute workload,
+# so optimize for size and strip symbols.
+[profile.release]
+opt-level = "z"     # optimize for size
+lto = true          # link-time optimization
+codegen-units = 1   # better optimization at the cost of build time
+panic = "abort"     # drop unwinding tables
+strip = true        # strip symbols from the final exe

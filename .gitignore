@@ -1,0 +1,13 @@
+# Rust build output
+/target
+
+# Downloaded PRISM SDK (fetched per-machine from the releases page, not vendored)
+/vendor/
+
+# Backups / editor cruft
+**/*.rs.bk
+*.pdb
+
+# OS noise
+Thumbs.db
+.DS_Store
