@@ -13,7 +13,7 @@ use std::rc::Rc;
 use wxdragon::prelude::*;
 
 use crate::alarm::{Alarm, State};
-use crate::{alarm, audio};
+use crate::audio;
 
 use super::alarm_dialog;
 

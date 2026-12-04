@@ -52,7 +52,7 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
     let hour_choice = Choice::builder(&panel)
         .with_choices((1..=12).map(|h| h.to_string()).collect())
         .build();
-    hour_choice.set_selection((now.hour12 as i32) - 1);
+    hour_choice.set_selection((now.hour12 - 1) as u32);
     hour_choice.set_accessibility_label("Hour");
     {
         let hour = hour.clone();
@@ -69,7 +69,7 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
     let minute_choice = Choice::builder(&panel)
         .with_choices((0..=59).map(|m| format!("{m:02}")).collect())
         .build();
-    minute_choice.set_selection(now.minute as i32);
+    minute_choice.set_selection(now.minute as u32);
     minute_choice.set_accessibility_label("Minute");
     {
         let minute = minute.clone();
@@ -87,7 +87,7 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
     let second_choice = Choice::builder(&panel)
         .with_choices((0..=59).map(|s| format!("{s:02}")).collect())
         .build();
-    second_choice.set_selection(now.second as i32);
+    second_choice.set_selection(now.second as u32);
     second_choice.set_accessibility_label("Second");
     {
         let second = second.clone();

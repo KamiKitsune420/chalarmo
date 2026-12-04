@@ -16,12 +16,6 @@ pub const SET: &[u8] = include_bytes!("../assets/sounds/alrmset.wav");
 /// Played on an error.
 pub const ERROR: &[u8] = include_bytes!("../assets/sounds/error.wav");
 
-/// The two alarm sounds that come with the program, as (display name, bytes).
-pub const BUILTIN_ALARMS: &[(&str, &[u8])] = &[
-    ("Built-in: Alarm 1", ALARM_01),
-    ("Built-in: Alarm 2", ALARM_02),
-];
-
 /// Play embedded sound bytes, returning a handle that keeps playback alive;
 /// drop it to stop. (Scaffold — verify against the pinned `rodio` version.)
 #[allow(dead_code)]
