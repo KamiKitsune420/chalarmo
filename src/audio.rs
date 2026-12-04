@@ -26,6 +26,38 @@ pub fn play(bytes: &'static [u8]) -> Result<(rodio::OutputStream, rodio::Sink), 
     Ok((stream, sink))
 }
 
+/// Play embedded sound bytes on an endless loop (for a ringing alarm). Returns
+/// a handle; drop it to stop the ringing.
+#[allow(dead_code)]
+pub fn play_looping(
+    bytes: &'static [u8],
+) -> Result<(rodio::OutputStream, rodio::Sink), Box<dyn std::error::Error>> {
+    use rodio::Source;
+    let (stream, handle) = rodio::OutputStream::try_default()?;
+    let sink = rodio::Sink::try_new(&handle)?;
+    // `buffered()` makes the decoded source Clone-able, which `repeat_infinite`
+    // needs (a raw Decoder is not Clone).
+    let source = rodio::Decoder::new(Cursor::new(bytes))?
+        .buffered()
+        .repeat_infinite();
+    sink.append(source);
+    Ok((stream, sink))
+}
+
+/// Play a file on an endless loop (for a ringing alarm). Drop the handle to stop.
+#[allow(dead_code)]
+pub fn play_file_looping(
+    path: &std::path::Path,
+) -> Result<(rodio::OutputStream, rodio::Sink), Box<dyn std::error::Error>> {
+    use rodio::Source;
+    let (stream, handle) = rodio::OutputStream::try_default()?;
+    let sink = rodio::Sink::try_new(&handle)?;
+    let file = std::io::BufReader::new(std::fs::File::open(path)?);
+    let source = rodio::Decoder::new(file)?.buffered().repeat_infinite();
+    sink.append(source);
+    Ok((stream, sink))
+}
+
 /// Play embedded sound bytes and block until finished. Used for short
 /// confirmation sounds (e.g. the "set" sound) that should complete before the
 /// next step. (Scaffold — verify against the pinned `rodio` version.)

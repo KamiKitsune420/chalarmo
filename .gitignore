@@ -8,6 +8,9 @@
 **/*.rs.bk
 *.pdb
 
+# Local, machine-specific dev build helper (hardcodes D:\ toolchain paths)
+/dev-build.ps1
+
 # OS noise
 Thumbs.db
 .DS_Store

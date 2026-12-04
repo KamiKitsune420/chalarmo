@@ -5,6 +5,7 @@ mod alarm;
 mod audio;
 mod clock;
 mod paths;
+mod scheduler;
 mod sounds;
 mod ui;
 #[cfg(feature = "speech")]

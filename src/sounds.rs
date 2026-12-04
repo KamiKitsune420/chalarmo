@@ -71,6 +71,19 @@ pub fn preview(
     }
 }
 
+/// Ring a sound on an endless loop (a firing alarm). Drop the handle to stop.
+pub fn ring(
+    sound: &Sound,
+) -> Result<(rodio::OutputStream, rodio::Sink), Box<dyn std::error::Error>> {
+    match sound {
+        Sound::Builtin(_) => {
+            let bytes = builtin_bytes(sound).ok_or("unknown built-in sound")?;
+            audio::play_looping(bytes)
+        }
+        Sound::System(p) | Sound::Custom(p) => audio::play_file_looping(p),
+    }
+}
+
 /// Scan the operating system's standard sound directory for playable files.
 fn system_sound_files() -> Vec<PathBuf> {
     let mut out = Vec::new();
