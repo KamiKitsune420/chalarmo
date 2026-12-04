@@ -30,6 +30,7 @@ const ID_EXIT: i32 = 1002;
 const ID_START: i32 = 1010;
 const ID_STOP: i32 = 1011;
 const ID_PAUSE: i32 = 1012;
+const ID_EDIT: i32 = 1014;
 const ID_DELETE: i32 = 1013;
 const ID_TRAY_OPEN: i32 = 1020;
 const ID_TRAY_QUIT: i32 = 1021;
@@ -166,7 +167,7 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
             frame.on_menu_selected(move |e| match e.get_id() {
                 ID_NEW => {
                     let dir = state.borrow().dir.clone();
-                    if let Some((path, alarm)) = alarm_dialog::show(&frame, &dir) {
+                    if let Some((path, alarm)) = alarm_dialog::show(&frame, &dir, None) {
                         state.borrow_mut().entries.push(Entry {
                             path,
                             alarm,
@@ -187,6 +188,7 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
         {
             let panel = panel;
             let list = list;
+            let frame = frame;
             let state = state.clone();
             let taskbar = taskbar.clone();
             let icon = icon.clone();
@@ -200,10 +202,12 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
                     .append_item(ID_STOP, "Stop", "Disarm this alarm")
                     .append_item(ID_PAUSE, "Pause", "Pause this alarm")
                     .append_separator()
+                    .append_item(ID_EDIT, "Edit...", "Edit this alarm")
                     .append_item(ID_DELETE, "Delete", "Delete this alarm")
                     .build();
                 {
                     let list = list;
+                    let frame = frame;
                     let state = state.clone();
                     let taskbar = taskbar.clone();
                     let icon = icon.clone();
@@ -217,6 +221,7 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
                             ID_START => set_state(&list, &state, &taskbar, &icon, i, State::Running, "started"),
                             ID_STOP => set_state(&list, &state, &taskbar, &icon, i, State::Stopped, "stopped"),
                             ID_PAUSE => set_state(&list, &state, &taskbar, &icon, i, State::Paused, "paused"),
+                            ID_EDIT => edit(&frame, &list, &state, &taskbar, &icon, i),
                             ID_DELETE => delete(&list, &state, &taskbar, &icon, i),
                             _ => {}
                         }
@@ -440,6 +445,39 @@ fn set_state(
     #[cfg(feature = "speech")]
     speech::announce(&format!("{name} {verb}"), true);
     let _ = (name, verb);
+}
+
+fn edit(
+    frame: &Frame,
+    list: &ListCtrl,
+    state: &Rc<RefCell<AppState>>,
+    taskbar: &TaskBarIcon,
+    icon: &Bitmap,
+    i: usize,
+) {
+    // Clone out what the dialog needs; hold no borrow across the modal.
+    let Some((path, alarm, dir)) = ({
+        let s = state.borrow();
+        s.entries
+            .get(i)
+            .map(|e| (e.path.clone(), e.alarm.clone(), s.dir.clone()))
+    }) else {
+        return;
+    };
+
+    if let Some((new_path, new_alarm)) =
+        alarm_dialog::show(frame, &dir, Some((&path, &alarm)))
+    {
+        let mut s = state.borrow_mut();
+        if let Some(e) = s.entries.get_mut(i) {
+            e.alarm = new_alarm;
+            e.path = new_path;
+            e.last_fired = None; // let the edited alarm fire fresh
+            e.snooze_until = None;
+        }
+    }
+    refresh(list, &state.borrow());
+    set_tray(taskbar, icon, &state.borrow());
 }
 
 fn delete(

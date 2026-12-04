@@ -44,11 +44,11 @@ Speech is behind the `speech` feature and links the prebuilt PRISM library:
 
 1. Download `prism-windows-x64.zip` from the
    [PRISM releases page](https://github.com/ethindp/prism/releases) and extract it.
-2. Point an environment variable at the extracted SDK (the folder containing
-   `include/` and `lib/`):
+2. Point `PRISM_SDK_DIR` at the `dynamic/release` folder inside it (the one that
+   holds `lib/prism.lib` and `bin/*.dll`):
 
    ```powershell
-   $env:PRISM_SDK_DIR = "C:\path\to\prism-windows-x64"
+   $env:PRISM_SDK_DIR = "C:\path\to\prism-windows-x64\dynamic\release"
    ```
 
 3. Build with the feature on:
@@ -57,9 +57,14 @@ Speech is behind the `speech` feature and links the prebuilt PRISM library:
    cargo run --features speech
    ```
 
-> Note: PRISM's screen-reader backends load vendor DLLs that are not present on
-> every machine. If those imports need delay-loading, that is configured in
-> `build.rs` — see the comments there.
+4. At runtime the exe needs PRISM's DLLs beside it. Copy these from the SDK's
+   `bin/` next to `chalarmo.exe` (e.g. into `target/debug/`):
+   `prism.dll`, `SpeechCore.dll`, `SRAL.dll`, `tolk.dll`, `UniversalSpeech.dll`.
+
+PRISM picks the best speech backend present — a running screen reader (NVDA,
+JAWS, …) or SAPI otherwise — so chalarmo speaks confirmations, state changes,
+and the ringing alarm. The backend DLLs load the actual screen-reader clients
+lazily at runtime, so no delay-loading is required.
 
 ## Sounds
 

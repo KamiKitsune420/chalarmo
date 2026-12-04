@@ -15,6 +15,18 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=PRISM_SDK_DIR");
 
+    // Embed a Windows application manifest declaring Common Controls v6. Without
+    // it wxWidgets pops a "no correct manifest" warning and widgets aren't
+    // themed. Merged into the binary's manifest by the MSVC linker.
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap())
+            .join("assets")
+            .join("chalarmo.manifest");
+        println!("cargo:rerun-if-changed={}", manifest.display());
+        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
+    }
+
     if env::var("CARGO_FEATURE_SPEECH").is_err() {
         return; // speech feature disabled — nothing to link
     }

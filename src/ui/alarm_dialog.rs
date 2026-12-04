@@ -1,17 +1,14 @@
-//! The "create alarm" window (opened with Ctrl+N from the main window).
+//! The create/edit alarm window.
 //!
-//! Layout, top to bottom: name field, hour / minute / second / AM-PM pickers
-//! (defaulting to the current time), the alarm-sound list (previewed as you move
-//! through it), a "select a custom alarm sound" button, a Daily checkbox and
-//! seven day-of-week checkboxes, and finally the Create button.
+//! Opened with Ctrl+N (create) or from the context menu's Edit (edit). Layout,
+//! top to bottom: name field, hour / minute / second / AM-PM pickers, the
+//! alarm-sound list (previewed as you move through it), a "select a custom
+//! alarm sound" button, a Daily checkbox and seven day-of-week checkboxes, and
+//! finally the Create/Save button.
 //!
-//! On Create: the `.alrm` file is written, the "set" sound plays, and (with the
-//! `speech` feature) "created successfully!" is spoken.
-//!
-//! NOTE: widget state is mirrored into `Rc<RefCell<..>>` cells via each
-//! control's change event, so Create reads plain values rather than relying on
-//! getters whose exact names vary across wxDragon versions. Risky/unverified
-//! wxDragon calls are marked `UNVERIFIED` — to be confirmed at first build.
+//! On confirm: the `.alrm` file is written (a new file when creating, the same
+//! file overwritten when editing), the "set" sound plays, and (with the
+//! `speech` feature) a confirmation is spoken.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -25,34 +22,50 @@ use crate::{alarm, audio, clock, sounds};
 #[cfg(feature = "speech")]
 use crate::speech;
 
-/// Keeps a preview playback alive; replaced each time a new sound is previewed
-/// (dropping the old handle stops it).
+/// Keeps a preview playback alive; replaced each time a new sound is previewed.
 type PreviewHandle = Rc<RefCell<Option<(rodio::OutputStream, rodio::Sink)>>>;
 
-/// Show the modal create-alarm dialog. Returns the saved `(path, alarm)` if the
-/// user created one, or `None` if they cancelled/closed.
-pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
-    let dialog = Dialog::builder(parent, "Create Alarm")
-        .with_size(400, 560)
-        .build();
-    let panel = Panel::builder(&dialog).build();
+/// Show the modal dialog. Pass `existing` to edit an alarm in place; `None`
+/// creates a new one. Returns the saved `(path, alarm)`, or `None` if cancelled.
+pub fn show(
+    parent: &Frame,
+    dir: &Path,
+    existing: Option<(&Path, &Alarm)>,
+) -> Option<(PathBuf, Alarm)> {
+    let editing = existing.is_some();
+    let existing_path: Option<PathBuf> = existing.map(|(p, _)| p.to_path_buf());
 
+    // Initial field values: from the existing alarm when editing, else "now".
     let now = clock::now();
+    let init_name = existing.map(|(_, a)| a.name.clone()).unwrap_or_default();
+    let init_hour = existing.map(|(_, a)| a.hour).unwrap_or(now.hour12);
+    let init_minute = existing.map(|(_, a)| a.minute).unwrap_or(now.minute);
+    let init_second = existing.map(|(_, a)| a.second).unwrap_or(now.second);
+    let init_pm = existing
+        .map(|(_, a)| a.meridiem == Meridiem::Pm)
+        .unwrap_or(now.pm);
+    let init_sound = existing.map(|(_, a)| a.sound.clone());
+    let init_repeat = existing.map(|(_, a)| a.repeat.clone());
+
+    let title = if editing { "Edit Alarm" } else { "Create Alarm" };
+    let dialog = Dialog::builder(parent, title).with_size(400, 560).build();
+    let panel = Panel::builder(&dialog).build();
     let sizer = BoxSizer::builder(Orientation::Vertical).build();
 
     // --- Name -------------------------------------------------------------
     add_label(&panel, &sizer, "Name (optional):");
     let name_ctrl = TextCtrl::builder(&panel).build();
-    name_ctrl.set_accessibility_label("Alarm name"); // UNVERIFIED method name
+    name_ctrl.set_value(&init_name);
+    name_ctrl.set_accessibility_label("Alarm name");
     sizer.add(&name_ctrl, 0, SizerFlag::Expand | SizerFlag::All, 5);
 
     // --- Hour / Minute / Second / AM-PM ----------------------------------
-    let hour = Rc::new(RefCell::new(now.hour12));
+    let hour = Rc::new(RefCell::new(init_hour));
     add_label(&panel, &sizer, "Hour:");
     let hour_choice = Choice::builder(&panel)
         .with_choices((1..=12).map(|h| h.to_string()).collect())
         .build();
-    hour_choice.set_selection((now.hour12 - 1) as u32);
+    hour_choice.set_selection((init_hour - 1) as u32);
     hour_choice.set_accessibility_label("Hour");
     {
         let hour = hour.clone();
@@ -64,12 +77,12 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
     }
     sizer.add(&hour_choice, 0, SizerFlag::Expand | SizerFlag::All, 5);
 
-    let minute = Rc::new(RefCell::new(now.minute));
+    let minute = Rc::new(RefCell::new(init_minute));
     add_label(&panel, &sizer, "Minute:");
     let minute_choice = Choice::builder(&panel)
         .with_choices((0..=59).map(|m| format!("{m:02}")).collect())
         .build();
-    minute_choice.set_selection(now.minute as u32);
+    minute_choice.set_selection(init_minute as u32);
     minute_choice.set_accessibility_label("Minute");
     {
         let minute = minute.clone();
@@ -82,12 +95,12 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
     sizer.add(&minute_choice, 0, SizerFlag::Expand | SizerFlag::All, 5);
 
     // The part no one else has: a per-second picker.
-    let second = Rc::new(RefCell::new(now.second));
+    let second = Rc::new(RefCell::new(init_second));
     add_label(&panel, &sizer, "Second:");
     let second_choice = Choice::builder(&panel)
         .with_choices((0..=59).map(|s| format!("{s:02}")).collect())
         .build();
-    second_choice.set_selection(now.second as u32);
+    second_choice.set_selection(init_second as u32);
     second_choice.set_accessibility_label("Second");
     {
         let second = second.clone();
@@ -99,12 +112,12 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
     }
     sizer.add(&second_choice, 0, SizerFlag::Expand | SizerFlag::All, 5);
 
-    let pm = Rc::new(RefCell::new(now.pm));
+    let pm = Rc::new(RefCell::new(init_pm));
     add_label(&panel, &sizer, "AM / PM:");
     let ampm_choice = Choice::builder(&panel)
         .with_choices(vec!["AM".to_string(), "PM".to_string()])
         .build();
-    ampm_choice.set_selection(if now.pm { 1 } else { 0 });
+    ampm_choice.set_selection(if init_pm { 1 } else { 0 });
     ampm_choice.set_accessibility_label("AM or PM");
     {
         let pm = pm.clone();
@@ -118,14 +131,22 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
 
     // --- Sound (previewed on selection) ----------------------------------
     let choices = Rc::new(sounds::list_choices());
-    let selected_sound = Rc::new(RefCell::new(choices[0].sound.clone()));
+    let selected_sound = Rc::new(RefCell::new(
+        init_sound.clone().unwrap_or_else(|| choices[0].sound.clone()),
+    ));
     let preview: PreviewHandle = Rc::new(RefCell::new(None));
 
     add_label(&panel, &sizer, "Alarm sound:");
     let sound_choice = Choice::builder(&panel)
         .with_choices(choices.iter().map(|c| c.label.clone()).collect())
         .build();
-    sound_choice.set_selection(0);
+    // Select the matching entry when editing (custom sounds won't be in the
+    // list, but `selected_sound` still holds them so they're preserved).
+    let sel_idx = init_sound
+        .as_ref()
+        .and_then(|s| choices.iter().position(|c| &c.sound == s))
+        .unwrap_or(0);
+    sound_choice.set_selection(sel_idx as u32);
     sound_choice.set_accessibility_label("Alarm sound");
     {
         let choices = choices.clone();
@@ -135,7 +156,6 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
             if let Some(i) = e.get_selection() {
                 if let Some(choice) = choices.get(i as usize) {
                     *selected_sound.borrow_mut() = choice.sound.clone();
-                    // Play it so the user can hear it as they move through.
                     *preview.borrow_mut() = sounds::preview(&choice.sound).ok();
                 }
             }
@@ -151,14 +171,12 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
     {
         let selected_sound = selected_sound.clone();
         let preview = preview.clone();
-        let dialog = dialog; // Copy handle
+        let dialog = dialog;
         custom_btn.on_click(move |_| {
             let fd = FileDialog::builder(&dialog)
                 .with_message("Choose a custom alarm sound")
                 .with_style(FileDialogStyle::Open | FileDialogStyle::FileMustExist)
-                .with_wildcard(
-                    "Audio files|*.wav;*.ogg;*.mp3;*.flac|All files (*.*)|*.*",
-                )
+                .with_wildcard("Audio files|*.wav;*.ogg;*.mp3;*.flac|All files (*.*)|*.*")
                 .build();
             if fd.show_modal() == wxdragon::id::ID_OK {
                 if let Some(p) = fd.get_path() {
@@ -172,8 +190,10 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
     sizer.add(&custom_btn, 0, SizerFlag::Expand | SizerFlag::All, 5);
 
     // --- Repeat: Daily + per-day ------------------------------------------
-    let daily = Rc::new(RefCell::new(false));
+    let is_daily = matches!(init_repeat, Some(Repeat::Daily));
+    let daily = Rc::new(RefCell::new(is_daily));
     let daily_cb = CheckBox::builder(&panel).with_label("Daily").build();
+    daily_cb.set_value(is_daily);
     daily_cb.set_accessibility_label("Repeat daily");
     {
         let daily = daily.clone();
@@ -182,11 +202,15 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
     sizer.add(&daily_cb, 0, SizerFlag::All, 5);
 
     add_label(&panel, &sizer, "Or specific days:");
-    let days: Vec<Rc<RefCell<bool>>> =
-        Weekday::ALL.iter().map(|_| Rc::new(RefCell::new(false))).collect();
+    let day_checked = |wd: Weekday| matches!(&init_repeat, Some(Repeat::Days(ds)) if ds.contains(&wd));
+    let days: Vec<Rc<RefCell<bool>>> = Weekday::ALL
+        .iter()
+        .map(|wd| Rc::new(RefCell::new(day_checked(*wd))))
+        .collect();
     let days_row = BoxSizer::builder(Orientation::Horizontal).build();
     for (idx, wd) in Weekday::ALL.iter().enumerate() {
         let cb = CheckBox::builder(&panel).with_label(wd.as_str()).build();
+        cb.set_value(*days[idx].borrow());
         cb.set_accessibility_label(&format!("Repeat on {}", wd.full()));
         let flag = days[idx].clone();
         cb.on_toggled(move |e| *flag.borrow_mut() = e.is_checked());
@@ -194,21 +218,22 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
     }
     sizer.add_sizer(&days_row, 0, SizerFlag::All, 2);
 
-    // --- Create button ----------------------------------------------------
+    // --- Confirm button ---------------------------------------------------
     let result: Rc<RefCell<Option<(PathBuf, Alarm)>>> = Rc::new(RefCell::new(None));
-    let create_btn = Button::builder(&panel).with_label("Create Alarm").build();
-    create_btn.set_accessibility_label("Create alarm");
+    let confirm_label = if editing { "Save" } else { "Create Alarm" };
+    let confirm_btn = Button::builder(&panel).with_label(confirm_label).build();
+    confirm_btn.set_accessibility_label(if editing { "Save alarm" } else { "Create alarm" });
     {
         let dir = dir.to_path_buf();
+        let existing_path = existing_path.clone();
         let result = result.clone();
         let dialog = dialog;
-        create_btn.on_click(move |_| {
+        confirm_btn.on_click(move |_| {
             let hour = *hour.borrow();
             let minute = *minute.borrow();
             let second = *second.borrow();
             let meridiem = if *pm.borrow() { Meridiem::Pm } else { Meridiem::Am };
 
-            // Auto-name a blank alarm.
             let raw = name_ctrl.get_value();
             let name = if raw.trim().is_empty() {
                 format!("Alarm {hour}:{minute:02} {}", meridiem.as_str())
@@ -242,24 +267,36 @@ pub fn show(parent: &Frame, dir: &Path) -> Option<(PathBuf, Alarm)> {
                 repeat,
             };
 
-            match alarm::save_new(&dir, &new_alarm) {
+            // Overwrite the same file when editing; create a new file otherwise.
+            let saved = match &existing_path {
+                Some(p) => std::fs::write(p, new_alarm.to_file_string()).map(|_| p.clone()),
+                None => alarm::save_new(&dir, &new_alarm),
+            };
+
+            match saved {
                 Ok(path) => {
-                    // Play the "set" sound to completion, then announce.
                     let _ = audio::play_blocking(audio::SET);
                     #[cfg(feature = "speech")]
-                    speech::announce("created successfully!", true);
+                    speech::announce(
+                        if existing_path.is_some() {
+                            "saved"
+                        } else {
+                            "created successfully!"
+                        },
+                        true,
+                    );
                     *result.borrow_mut() = Some((path, new_alarm));
                     dialog.end_modal(wxdragon::id::ID_OK);
                 }
                 Err(_) => {
                     let _ = audio::play(audio::ERROR);
                     #[cfg(feature = "speech")]
-                    speech::announce("could not create the alarm", true);
+                    speech::announce("could not save the alarm", true);
                 }
             }
         });
     }
-    sizer.add(&create_btn, 0, SizerFlag::Expand | SizerFlag::All, 8);
+    sizer.add(&confirm_btn, 0, SizerFlag::Expand | SizerFlag::All, 8);
 
     panel.set_sizer(sizer, true);
 
