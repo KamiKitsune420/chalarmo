@@ -1,21 +1,32 @@
 //! chalarmo — a small, fast app for setting up and managing alarms.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod alarm;
 mod audio;
+mod clock;
+mod paths;
+mod sounds;
+mod ui;
 #[cfg(feature = "speech")]
 mod speech;
 
 fn main() {
-    // The default alarm tone is baked into the executable at compile time,
-    // so chalarmo ships as a single self-contained binary (see `audio`).
-    println!("chalarmo starting… (embedded default alarm: {} bytes)", audio::DEFAULT_ALARM.len());
+    // On launch, ensure the `alarms` folder exists next to the exe; every
+    // alarm is stored there as a `.alrm` file.
+    let alarms_dir = match paths::ensure_alarms_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("could not create alarms folder: {e}");
+            std::process::exit(1);
+        }
+    };
 
-    #[cfg(feature = "speech")]
-    speech::announce("chalarmo ready", true);
+    // Load any alarms already on disk; skip (and report) any that fail to parse.
+    let (loaded, errors) = alarm::load_dir(&alarms_dir).unwrap_or_default();
+    for (path, why) in &errors {
+        eprintln!("skipped {}: {}", path.display(), why);
+    }
 
-    // TODO: build the wxDragon main window here:
-    //   - a time picker to set an alarm
-    //   - a list of configured alarms (add / edit / remove)
-    //   - a background timer that fires alarms and plays `audio::DEFAULT_ALARM`
-    //   - system-tray icon so it keeps running in the background
-    // GUI wiring comes next, against wxDragon's widget API.
+    // Hand off to the GUI event loop.
+    ui::run(alarms_dir, loaded);
 }

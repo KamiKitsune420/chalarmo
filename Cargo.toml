@@ -12,6 +12,8 @@ readme = "README.md"
 wxdragon = "0.9"
 # Audio playback. Decodes the embedded alarm sounds from an in-memory cursor.
 rodio = "0.20"
+# Local wall-clock time, to default the hour/minute/second pickers to "now".
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 [features]
 # Screen-reader / TTS output via PRISM. Off by default so the project builds
