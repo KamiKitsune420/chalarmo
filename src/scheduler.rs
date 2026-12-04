@@ -61,6 +61,12 @@ pub fn is_due(alarm: &Alarm, now: NaiveDateTime, last_fired: Option<NaiveDate>) 
     (0..FIRE_WINDOW_MS).contains(&diff)
 }
 
+/// Has a snooze deadline arrived? (Same catch window as a scheduled fire.)
+pub fn snooze_due(snooze_until: NaiveDateTime, now: NaiveDateTime) -> bool {
+    let diff = now.signed_duration_since(snooze_until).num_milliseconds();
+    (0..FIRE_WINDOW_MS).contains(&diff)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

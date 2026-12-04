@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use chrono::{Local, NaiveDate};
+use chrono::{Duration, Local, NaiveDate, NaiveDateTime};
 use wxdragon::bitmap::Bitmap;
 use wxdragon::prelude::*;
 use wxdragon::timer::Timer;
@@ -34,13 +34,29 @@ const ID_DELETE: i32 = 1013;
 const ID_TRAY_OPEN: i32 = 1020;
 const ID_TRAY_QUIT: i32 = 1021;
 
-/// One row in the list: the file it lives in, its data, runtime state, and the
-/// last date it fired (so a repeating alarm fires once per day).
+/// One row in the list: the file it lives in, its data, runtime state, the last
+/// date it fired (so a repeating alarm fires once per day), and an optional
+/// snooze deadline (set when the user snoozes a ringing alarm).
 struct Entry {
     path: PathBuf,
     alarm: Alarm,
     state: State,
     last_fired: Option<NaiveDate>,
+    snooze_until: Option<NaiveDateTime>,
+}
+
+/// How long a snooze lasts.
+const SNOOZE_MINUTES: i64 = 5;
+
+/// What the user chose on the ringing dialog.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RingOutcome {
+    /// Silence now, re-ring in `SNOOZE_MINUTES`.
+    Snooze,
+    /// Silence; the alarm keeps its normal schedule (one-shot disarms).
+    Stop,
+    /// Silence and turn the alarm off (Paused) until Start.
+    Pause,
 }
 
 struct AppState {
@@ -86,6 +102,7 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
                     alarm,
                     state: State::Running,
                     last_fired: None,
+                    snooze_until: None,
                 })
                 .collect(),
             firing: false,
@@ -155,6 +172,7 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
                             alarm,
                             state: State::Running, // a new alarm is armed
                             last_fired: None,
+                            snooze_until: None,
                         });
                         refresh(&list, &state.borrow());
                         set_tray(&taskbar, &icon, &state.borrow());
@@ -255,6 +273,7 @@ fn tick(
     icon: &Bitmap,
 ) {
     // Find a due alarm without holding the borrow across the modal dialog.
+    // A pending snooze takes priority over the normal schedule.
     let due = {
         let s = state.borrow();
         if s.firing {
@@ -262,7 +281,14 @@ fn tick(
         }
         let now = Local::now().naive_local();
         s.entries.iter().enumerate().find_map(|(i, e)| {
-            if e.state == State::Running && scheduler::is_due(&e.alarm, now, e.last_fired) {
+            if e.state != State::Running {
+                return None;
+            }
+            let fires = match e.snooze_until {
+                Some(su) => scheduler::snooze_due(su, now),
+                None => scheduler::is_due(&e.alarm, now, e.last_fired),
+            };
+            if fires {
                 Some((
                     i,
                     e.alarm.name.clone(),
@@ -279,12 +305,13 @@ fn tick(
         return;
     };
 
-    // Mark firing + record today's date so it won't re-fire today.
+    // Mark firing; record today's date and consume any pending snooze.
     {
         let mut s = state.borrow_mut();
         s.firing = true;
         if let Some(e) = s.entries.get_mut(idx) {
             e.last_fired = Some(Local::now().date_naive());
+            e.snooze_until = None;
         }
     }
 
@@ -293,41 +320,83 @@ fn tick(
     #[cfg(feature = "speech")]
     speech::announce(&format!("Alarm: {name}"), true);
 
-    // Bring the window up and show a modal "dismiss" dialog.
-    frame.show(true);
-    let dlg = Dialog::builder(frame, "Alarm").with_size(340, 170).build();
-    let p = Panel::builder(&dlg).build();
-    let s = BoxSizer::builder(Orientation::Vertical).build();
-    let msg = StaticText::builder(&p)
-        .with_label(&format!("\u{23f0} {name}\n{time}"))
-        .build();
-    s.add(&msg, 0, SizerFlag::All, 14);
-    let dismiss = Button::builder(&p).with_label("Dismiss").build();
-    dismiss.set_accessibility_label("Dismiss alarm");
-    {
-        let dlg = dlg;
-        dismiss.on_click(move |_| {
-            dlg.end_modal(wxdragon::id::ID_OK);
-        });
-    }
-    s.add(&dismiss, 0, SizerFlag::Expand | SizerFlag::All, 10);
-    p.set_sizer(s, true);
-    dlg.show_modal();
-    dlg.destroy();
+    let outcome = show_ringing_dialog(frame, &name, &time);
     drop(_ring); // stop ringing
 
-    // Post-fire: clear the firing flag; a one-shot alarm disarms itself.
+    // Apply the outcome.
     {
         let mut s = state.borrow_mut();
         s.firing = false;
-        if once {
-            if let Some(e) = s.entries.get_mut(idx) {
-                e.state = State::Stopped;
+        if let Some(e) = s.entries.get_mut(idx) {
+            match outcome {
+                RingOutcome::Snooze => {
+                    e.snooze_until =
+                        Some(Local::now().naive_local() + Duration::minutes(SNOOZE_MINUTES));
+                }
+                RingOutcome::Stop => {
+                    e.snooze_until = None;
+                    if once {
+                        e.state = State::Stopped; // one-shot is done
+                    }
+                    // repeating alarms stay Running for their next scheduled time
+                }
+                RingOutcome::Pause => {
+                    e.snooze_until = None;
+                    e.state = State::Paused; // off until the user starts it again
+                }
             }
         }
     }
     refresh(list, &state.borrow());
     set_tray(taskbar, icon, &state.borrow());
+}
+
+/// Show the ringing alarm dialog in the foreground, with Snooze / Stop / Pause.
+/// Returns the chosen outcome (defaults to Stop if the window is just closed).
+fn show_ringing_dialog(frame: &Frame, name: &str, time: &str) -> RingOutcome {
+    // Pull the window to the front even if minimised, in the tray, or behind
+    // another app, and flash the taskbar entry.
+    frame.show(true);
+    if frame.is_iconized() {
+        frame.iconize(false);
+    }
+    frame.request_user_attention(UserAttentionFlag::Error);
+
+    let dlg = Dialog::builder(frame, "Alarm")
+        .with_style(DialogStyle::DefaultDialogStyle | DialogStyle::StayOnTop)
+        .with_size(360, 190)
+        .build();
+    let p = Panel::builder(&dlg).build();
+    let col = BoxSizer::builder(Orientation::Vertical).build();
+    let msg = StaticText::builder(&p)
+        .with_label(&format!("\u{23f0} {name}\n{time}"))
+        .build();
+    col.add(&msg, 0, SizerFlag::All, 14);
+
+    let outcome = Rc::new(RefCell::new(RingOutcome::Stop));
+    let row = BoxSizer::builder(Orientation::Horizontal).build();
+    for (label, acc, choice) in [
+        ("Snooze", "Snooze alarm for 5 minutes", RingOutcome::Snooze),
+        ("Stop", "Stop alarm", RingOutcome::Stop),
+        ("Pause", "Pause alarm until started again", RingOutcome::Pause),
+    ] {
+        let btn = Button::builder(&p).with_label(label).build();
+        btn.set_accessibility_label(acc);
+        let outcome = outcome.clone();
+        let dlg = dlg;
+        btn.on_click(move |_| {
+            *outcome.borrow_mut() = choice;
+            dlg.end_modal(wxdragon::id::ID_OK);
+        });
+        row.add(&btn, 1, SizerFlag::Expand | SizerFlag::All, 6);
+    }
+    col.add_sizer(&row, 0, SizerFlag::Expand | SizerFlag::All, 8);
+    p.set_sizer(col, true);
+
+    dlg.show_modal();
+    dlg.destroy();
+    let result = *outcome.borrow();
+    result
 }
 
 /// Rebuild all rows from state.
