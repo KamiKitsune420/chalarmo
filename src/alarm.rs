@@ -22,6 +22,8 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use chrono::NaiveDateTime;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Meridiem {
     Am,
@@ -138,13 +140,102 @@ impl Sound {
     }
 }
 
-/// Runtime state shown in the main window's context menu (not persisted).
+/// Runtime state of an alarm (persisted in the `.alrm` file).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum State {
     #[default]
     Stopped,
     Running,
     Paused,
+}
+
+impl State {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            State::Stopped => "stopped",
+            State::Running => "running",
+            State::Paused => "paused",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "stopped" => Some(State::Stopped),
+            "running" => Some(State::Running),
+            "paused" => Some(State::Paused),
+            _ => None,
+        }
+    }
+}
+
+/// The persisted runtime state that travels with an alarm: whether it is armed,
+/// the next fire time captured when it was paused (so a reopen can tell whether
+/// the trigger has passed), and any pending snooze deadline.
+#[derive(Clone)]
+pub struct RuntimeState {
+    pub state: State,
+    pub pause_target: Option<NaiveDateTime>,
+    pub snooze_until: Option<NaiveDateTime>,
+}
+
+impl Default for RuntimeState {
+    fn default() -> Self {
+        // A `.alrm` with no state lines (e.g. a brand-new one) is armed.
+        RuntimeState {
+            state: State::Running,
+            pause_target: None,
+            snooze_until: None,
+        }
+    }
+}
+
+const DT_FMT: &str = "%Y-%m-%dT%H:%M:%S";
+
+fn parse_dt(s: &str) -> Option<NaiveDateTime> {
+    NaiveDateTime::parse_from_str(s.trim(), DT_FMT).ok()
+}
+
+impl RuntimeState {
+    /// Parse the runtime-state lines from a `.alrm` file (defaults when absent).
+    pub fn from_file_string(text: &str) -> Self {
+        let mut rt = RuntimeState::default();
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                match k.trim() {
+                    "state" => {
+                        if let Some(s) = State::parse(v) {
+                            rt.state = s;
+                        }
+                    }
+                    "pause_target" => rt.pause_target = parse_dt(v),
+                    "snooze_until" => rt.snooze_until = parse_dt(v),
+                    _ => {}
+                }
+            }
+        }
+        rt
+    }
+
+    fn to_lines(&self) -> String {
+        let mut s = format!("state = {}\n", self.state.as_str());
+        if let Some(t) = self.pause_target {
+            s.push_str(&format!("pause_target = {}\n", t.format(DT_FMT)));
+        }
+        if let Some(t) = self.snooze_until {
+            s.push_str(&format!("snooze_until = {}\n", t.format(DT_FMT)));
+        }
+        s
+    }
+}
+
+/// Write an alarm plus its runtime state to `path`, overwriting it.
+pub fn write_entry(path: &Path, alarm: &Alarm, rt: &RuntimeState) -> io::Result<()> {
+    let mut s = alarm.to_file_string();
+    s.push_str(&rt.to_lines());
+    std::fs::write(path, s)
 }
 
 /// A single configured alarm.
@@ -336,9 +427,13 @@ impl fmt::Display for AlarmParseError {
 
 impl std::error::Error for AlarmParseError {}
 
-/// Load every `.alrm` file in a directory. Files that fail to parse are skipped
-/// and returned separately so the UI can report them without aborting load.
-pub fn load_dir(dir: &Path) -> io::Result<(Vec<(PathBuf, Alarm)>, Vec<(PathBuf, String)>)> {
+/// Load every `.alrm` file in a directory, each with its runtime state. Files
+/// that fail to parse are skipped and returned separately so the UI can report
+/// them without aborting load.
+#[allow(clippy::type_complexity)]
+pub fn load_dir(
+    dir: &Path,
+) -> io::Result<(Vec<(PathBuf, Alarm, RuntimeState)>, Vec<(PathBuf, String)>)> {
     let mut ok = Vec::new();
     let mut errs = Vec::new();
     if !dir.exists() {
@@ -351,7 +446,10 @@ pub fn load_dir(dir: &Path) -> io::Result<(Vec<(PathBuf, Alarm)>, Vec<(PathBuf, 
         }
         match std::fs::read_to_string(&path) {
             Ok(text) => match Alarm::from_file_string(&text) {
-                Ok(alarm) => ok.push((path, alarm)),
+                Ok(alarm) => {
+                    let rt = RuntimeState::from_file_string(&text);
+                    ok.push((path, alarm, rt));
+                }
                 Err(e) => errs.push((path, e.to_string())),
             },
             Err(e) => errs.push((path, e.to_string())),

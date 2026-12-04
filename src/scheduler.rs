@@ -1,7 +1,7 @@
 //! Deciding when an alarm should fire. Pure logic (no GUI), so it is unit-tested
 //! directly; the GUI drives it from a 1-second timer.
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Weekday as CWeekday};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Weekday as CWeekday};
 
 use crate::alarm::{Alarm, Meridiem, Repeat, Weekday};
 
@@ -67,6 +67,21 @@ pub fn snooze_due(snooze_until: NaiveDateTime, now: NaiveDateTime) -> bool {
     (0..FIRE_WINDOW_MS).contains(&diff)
 }
 
+/// The next date-time at or after `from` when this alarm would fire, scanning up
+/// to a week ahead. Used to record a paused alarm's upcoming trigger so a reopen
+/// can tell whether it has slipped past.
+pub fn next_fire_after(alarm: &Alarm, from: NaiveDateTime) -> Option<NaiveDateTime> {
+    let target = target_time(alarm);
+    for add in 0..8 {
+        let date = from.date() + Duration::days(add);
+        let dt = date.and_time(target);
+        if dt >= from && applies_today(alarm, date.weekday()) {
+            return Some(dt);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +129,23 @@ mod tests {
         let a = alarm(7, 30, 0, Meridiem::Am, Repeat::Daily);
         let now = dt(2026, 12, 7, 7, 30, 0, 0);
         assert!(!is_due(&a, now, Some(now.date())));
+    }
+
+    #[test]
+    fn next_fire_today_or_tomorrow() {
+        let a = alarm(7, 30, 0, Meridiem::Am, Repeat::Daily);
+        // Before the time today -> fires today.
+        let before = dt(2026, 12, 7, 6, 0, 0, 0);
+        assert_eq!(
+            next_fire_after(&a, before).unwrap(),
+            dt(2026, 12, 7, 7, 30, 0, 0)
+        );
+        // After the time today -> fires tomorrow.
+        let after = dt(2026, 12, 7, 8, 0, 0, 0);
+        assert_eq!(
+            next_fire_after(&a, after).unwrap(),
+            dt(2026, 12, 8, 7, 30, 0, 0)
+        );
     }
 
     #[test]

@@ -1,10 +1,14 @@
-//! The main window: a list of alarms, a File menu (New Alarm = Ctrl+N), a
-//! context menu (Applications key / right-click) to Start / Stop / Pause /
-//! Delete, a one-second scheduler that fires due alarms, and a system-tray icon.
+//! The main window: the alarm list, the File menu (New Alarm = Ctrl+N), the
+//! context menu (Start / Pause / Stop / Edit / Delete), a one-second scheduler
+//! that fires due alarms, and a system-tray icon.
 //!
-//! Closing the window (the X button) hides to the tray instead of exiting; the
-//! tray tooltip reads "chalarmo, N alarms running". Quitting for real is done
-//! from the tray menu.
+//! Run state (Running / Paused / Stopped, plus a paused alarm's next-fire time
+//! and any snooze deadline) is persisted into each `.alrm` file, so it survives
+//! restarts:
+//!   * Closing for real while alarms run -> prompt Stop all / Pause all.
+//!   * On reopen, a paused alarm whose trigger hasn't passed resumes itself;
+//!     ones whose time slipped by are offered a Restart.
+//!   * Closing the window (X) just hides to the tray; the app keeps running.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -16,8 +20,8 @@ use wxdragon::prelude::*;
 use wxdragon::timer::Timer;
 use wxdragon::widgets::{TaskBarIcon, TaskBarIconType};
 
-use crate::alarm::{Alarm, Repeat, State};
-use crate::{scheduler, sounds};
+use crate::alarm::{Alarm, Repeat, RuntimeState, State};
+use crate::{alarm, scheduler, sounds};
 
 use super::alarm_dialog;
 
@@ -35,29 +39,28 @@ const ID_DELETE: i32 = 1013;
 const ID_TRAY_OPEN: i32 = 1020;
 const ID_TRAY_QUIT: i32 = 1021;
 
-/// One row in the list: the file it lives in, its data, runtime state, the last
-/// date it fired (so a repeating alarm fires once per day), and an optional
-/// snooze deadline (set when the user snoozes a ringing alarm).
+const SNOOZE_MINUTES: i64 = 5;
+
+/// One row in the list: file, definition, run state, last fire date (so a
+/// repeat fires once per day), a pending snooze deadline, and — when paused —
+/// the next fire time captured at pause (to detect a missed trigger on reopen).
 struct Entry {
     path: PathBuf,
     alarm: Alarm,
     state: State,
     last_fired: Option<NaiveDate>,
     snooze_until: Option<NaiveDateTime>,
+    pause_target: Option<NaiveDateTime>,
 }
 
-/// How long a snooze lasts.
-const SNOOZE_MINUTES: i64 = 5;
-
-/// What the user chose on the ringing dialog.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RingOutcome {
-    /// Silence now, re-ring in `SNOOZE_MINUTES`.
-    Snooze,
-    /// Silence; the alarm keeps its normal schedule (one-shot disarms).
-    Stop,
-    /// Silence and turn the alarm off (Paused) until Start.
-    Pause,
+impl Entry {
+    fn runtime(&self) -> RuntimeState {
+        RuntimeState {
+            state: self.state,
+            pause_target: self.pause_target,
+            snooze_until: self.snooze_until,
+        }
+    }
 }
 
 struct AppState {
@@ -73,9 +76,16 @@ impl AppState {
     }
 }
 
-/// Run the GUI event loop. `initial` is whatever was already on disk; loaded
-/// alarms start armed (Running).
-pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
+/// What the user chose on the ringing dialog.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RingOutcome {
+    Snooze,
+    Stop,
+    Pause,
+}
+
+/// Run the GUI event loop. `initial` is what was loaded from disk, with state.
+pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm, RuntimeState)>) {
     let _ = wxdragon::main(move |_| {
         SystemOptions::set_option_by_int("msw.no-manifest-check", 1);
 
@@ -90,22 +100,48 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
             .build();
         list.insert_column(0, "Name", ListColumnFormat::Left, 200);
         list.insert_column(1, "Time", ListColumnFormat::Left, 130);
-        list.insert_column(2, "Repeat", ListColumnFormat::Left, 160);
-        list.insert_column(3, "State", ListColumnFormat::Left, 90);
+        list.insert_column(2, "Repeat", ListColumnFormat::Left, 150);
+        list.insert_column(3, "State", ListColumnFormat::Left, 110);
         list.set_accessibility_label("Alarms");
+
+        // Apply reopen logic: resume paused alarms whose trigger is still ahead;
+        // collect the ones whose trigger slipped past while closed.
+        let now = Local::now().naive_local();
+        let mut expired: Vec<usize> = Vec::new();
+        let entries: Vec<Entry> = initial
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (path, alarm, rt))| {
+                let mut state = rt.state;
+                let mut pause_target = rt.pause_target;
+                let mut snooze_until = rt.snooze_until;
+                if matches!(snooze_until, Some(su) if su <= now) {
+                    snooze_until = None; // stale snooze
+                }
+                if state == State::Paused {
+                    match pause_target {
+                        Some(t) if now < t => {
+                            state = State::Running; // trigger still ahead -> resume
+                            pause_target = None;
+                        }
+                        Some(_) => expired.push(idx), // trigger passed while paused
+                        None => {}
+                    }
+                }
+                Entry {
+                    path,
+                    alarm,
+                    state,
+                    last_fired: None,
+                    snooze_until,
+                    pause_target,
+                }
+            })
+            .collect();
 
         let state = Rc::new(RefCell::new(AppState {
             dir,
-            entries: initial
-                .into_iter()
-                .map(|(path, alarm)| Entry {
-                    path,
-                    alarm,
-                    state: State::Running,
-                    last_fired: None,
-                    snooze_until: None,
-                })
-                .collect(),
+            entries,
             firing: false,
         }));
         refresh(&list, &state.borrow());
@@ -116,7 +152,6 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
 
         // --- System-tray icon ------------------------------------------------
         let icon = Rc::new(make_tray_icon());
-        // TaskBarIcon is not Clone, so share it through an Rc.
         let taskbar = Rc::new(
             TaskBarIcon::builder()
                 .with_icon_type(TaskBarIconType::Default)
@@ -137,7 +172,7 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
                     frame.show(true);
                 }
                 ID_TRAY_QUIT => {
-                    frame.close(true); // forced -> not vetoable -> real exit
+                    frame.close(true);
                 }
                 _ => {}
             });
@@ -168,13 +203,20 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
                 ID_NEW => {
                     let dir = state.borrow().dir.clone();
                     if let Some((path, alarm)) = alarm_dialog::show(&frame, &dir, None) {
-                        state.borrow_mut().entries.push(Entry {
-                            path,
-                            alarm,
-                            state: State::Running, // a new alarm is armed
-                            last_fired: None,
-                            snooze_until: None,
-                        });
+                        {
+                            let mut s = state.borrow_mut();
+                            s.entries.push(Entry {
+                                path,
+                                alarm,
+                                state: State::Running,
+                                last_fired: None,
+                                snooze_until: None,
+                                pause_target: None,
+                            });
+                            if let Some(e) = s.entries.last() {
+                                persist(e); // record run state alongside the definition
+                            }
+                        }
                         refresh(&list, &state.borrow());
                         set_tray(&taskbar, &icon, &state.borrow());
                     }
@@ -184,7 +226,7 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
             });
         }
 
-        // --- Context menu: Start / Stop / Pause / Delete ---------------------
+        // --- Context menu: Start / Pause / Stop / Edit / Delete --------------
         {
             let panel = panel;
             let list = list;
@@ -199,8 +241,8 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
                 }
                 let mut menu = Menu::builder()
                     .append_item(ID_START, "Start", "Arm this alarm")
-                    .append_item(ID_STOP, "Stop", "Disarm this alarm")
                     .append_item(ID_PAUSE, "Pause", "Pause this alarm")
+                    .append_item(ID_STOP, "Stop", "Disarm this alarm")
                     .append_separator()
                     .append_item(ID_EDIT, "Edit...", "Edit this alarm")
                     .append_item(ID_DELETE, "Delete", "Delete this alarm")
@@ -219,8 +261,8 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
                         let i = idx as usize;
                         match me.get_id() {
                             ID_START => set_state(&list, &state, &taskbar, &icon, i, State::Running, "started"),
-                            ID_STOP => set_state(&list, &state, &taskbar, &icon, i, State::Stopped, "stopped"),
                             ID_PAUSE => set_state(&list, &state, &taskbar, &icon, i, State::Paused, "paused"),
+                            ID_STOP => set_state(&list, &state, &taskbar, &icon, i, State::Stopped, "stopped"),
                             ID_EDIT => edit(&frame, &list, &state, &taskbar, &icon, i),
                             ID_DELETE => delete(&list, &state, &taskbar, &icon, i),
                             _ => {}
@@ -247,9 +289,10 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
         }
         timer.start(1000, false);
 
-        // --- Close to tray instead of exiting --------------------------------
+        // --- Close: X hides to tray; a real exit prompts if alarms run -------
         {
             let frame = frame;
+            let state = state.clone();
             let taskbar = taskbar.clone();
             frame.on_close(move |evt| {
                 if let wxdragon::WindowEventData::General(event) = &evt {
@@ -259,17 +302,96 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm)>) {
                         return;
                     }
                 }
-                // Forced close (tray Quit / Alt+F4 handled as exit): really leave.
+                // Real termination: decide what happens to running alarms.
+                let running: Vec<usize> = {
+                    let s = state.borrow();
+                    s.entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.state == State::Running)
+                        .map(|(i, _)| i)
+                        .collect()
+                };
+                if !running.is_empty() {
+                    let msg = format!(
+                        "Warning! You have {} alarm(s) running.\n\nchalarmo is about to \
+                         close, so they won't go off. What would you like to do?",
+                        running.len()
+                    );
+                    // 0 = Stop all, 1 = Pause all (default).
+                    let choice = prompt_choice(
+                        &frame,
+                        "Alarms running",
+                        &msg,
+                        &[
+                            ("Stop all", "Stop all alarms"),
+                            ("Pause all", "Pause all alarms"),
+                        ],
+                        1,
+                    );
+                    let now = Local::now().naive_local();
+                    let mut s = state.borrow_mut();
+                    for i in running {
+                        if let Some(e) = s.entries.get_mut(i) {
+                            e.snooze_until = None;
+                            if choice == 0 {
+                                e.state = State::Stopped;
+                                e.pause_target = None;
+                            } else {
+                                e.state = State::Paused;
+                                e.pause_target = scheduler::next_fire_after(&e.alarm, now);
+                            }
+                            persist(e);
+                        }
+                    }
+                }
                 taskbar.remove_icon();
             });
         }
 
         frame.show(true);
         frame.centre();
+
+        // Persist the reopen decisions (resumed alarms), then handle any that
+        // expired while paused.
+        {
+            let s = state.borrow();
+            for e in &s.entries {
+                persist(e);
+            }
+        }
+        if !expired.is_empty() {
+            let msg = format!(
+                "Warning! {} paused alarm(s) passed their alarm time while chalarmo \
+                 was closed.\n\nRestart them? They'll come back at their next \
+                 scheduled time (e.g. tomorrow).",
+                expired.len()
+            );
+            // 0 = Restart, 1 = Leave off (default).
+            let restart = prompt_choice(
+                &frame,
+                "Paused alarms expired",
+                &msg,
+                &[("Restart", "Restart alarms"), ("Leave off", "Leave alarms off")],
+                1,
+            ) == 0;
+            {
+                let mut s = state.borrow_mut();
+                for idx in &expired {
+                    if let Some(e) = s.entries.get_mut(*idx) {
+                        e.state = if restart { State::Running } else { State::Stopped };
+                        e.pause_target = None;
+                        persist(e);
+                    }
+                }
+            }
+            refresh(&list, &state.borrow());
+            set_tray(&taskbar, &icon, &state.borrow());
+        }
     });
 }
 
-/// One scheduler tick: fire the first due armed alarm, if any.
+/// One scheduler tick: refresh snooze countdowns, then fire the first due alarm.
 fn tick(
     frame: &Frame,
     list: &ListCtrl,
@@ -277,8 +399,8 @@ fn tick(
     taskbar: &TaskBarIcon,
     icon: &Bitmap,
 ) {
-    // Find a due alarm without holding the borrow across the modal dialog.
-    // A pending snooze takes priority over the normal schedule.
+    update_states(list, &state.borrow()); // live snooze countdowns
+
     let due = {
         let s = state.borrow();
         if s.firing {
@@ -310,7 +432,6 @@ fn tick(
         return;
     };
 
-    // Mark firing; record today's date and consume any pending snooze.
     {
         let mut s = state.borrow_mut();
         s.firing = true;
@@ -320,15 +441,13 @@ fn tick(
         }
     }
 
-    // Ring the sound on a loop; the handle stops it when dropped.
     let _ring = sounds::ring(&sound);
     #[cfg(feature = "speech")]
     speech::announce(&format!("Alarm: {name}"), true);
 
     let outcome = show_ringing_dialog(frame, &name, &time);
-    drop(_ring); // stop ringing
+    drop(_ring);
 
-    // Apply the outcome.
     {
         let mut s = state.borrow_mut();
         s.firing = false;
@@ -341,15 +460,17 @@ fn tick(
                 RingOutcome::Stop => {
                     e.snooze_until = None;
                     if once {
-                        e.state = State::Stopped; // one-shot is done
+                        e.state = State::Stopped;
                     }
-                    // repeating alarms stay Running for their next scheduled time
                 }
                 RingOutcome::Pause => {
                     e.snooze_until = None;
-                    e.state = State::Paused; // off until the user starts it again
+                    e.state = State::Paused;
+                    e.pause_target =
+                        scheduler::next_fire_after(&e.alarm, Local::now().naive_local());
                 }
             }
+            persist(e);
         }
     }
     refresh(list, &state.borrow());
@@ -357,10 +478,7 @@ fn tick(
 }
 
 /// Show the ringing alarm dialog in the foreground, with Snooze / Stop / Pause.
-/// Returns the chosen outcome (defaults to Stop if the window is just closed).
 fn show_ringing_dialog(frame: &Frame, name: &str, time: &str) -> RingOutcome {
-    // Pull the window to the front even if minimised, in the tray, or behind
-    // another app, and flash the taskbar entry.
     frame.show(true);
     if frame.is_iconized() {
         frame.iconize(false);
@@ -404,15 +522,79 @@ fn show_ringing_dialog(frame: &Frame, name: &str, time: &str) -> RingOutcome {
     result
 }
 
+/// A modal warning with a row of labelled buttons. Returns the index of the
+/// button pressed, or `default_index` if the dialog is closed another way.
+fn prompt_choice(
+    parent: &Frame,
+    title: &str,
+    message: &str,
+    buttons: &[(&str, &str)],
+    default_index: usize,
+) -> usize {
+    let dlg = Dialog::builder(parent, title)
+        .with_style(DialogStyle::DefaultDialogStyle | DialogStyle::StayOnTop)
+        .with_size(440, 200)
+        .build();
+    let p = Panel::builder(&dlg).build();
+    let col = BoxSizer::builder(Orientation::Vertical).build();
+    let msg = StaticText::builder(&p).with_label(message).build();
+    col.add(&msg, 1, SizerFlag::Expand | SizerFlag::All, 14);
+
+    let choice = Rc::new(RefCell::new(default_index));
+    let row = BoxSizer::builder(Orientation::Horizontal).build();
+    for (idx, &(label, acc)) in buttons.iter().enumerate() {
+        let btn = Button::builder(&p).with_label(label).build();
+        btn.set_accessibility_label(acc);
+        let choice = choice.clone();
+        let dlg = dlg;
+        btn.on_click(move |_| {
+            *choice.borrow_mut() = idx;
+            dlg.end_modal(wxdragon::id::ID_OK);
+        });
+        row.add(&btn, 1, SizerFlag::Expand | SizerFlag::All, 6);
+    }
+    col.add_sizer(&row, 0, SizerFlag::Expand | SizerFlag::All, 8);
+    p.set_sizer(col, true);
+
+    dlg.show_modal();
+    dlg.destroy();
+    let result = *choice.borrow();
+    result
+}
+
 /// Rebuild all rows from state.
 fn refresh(list: &ListCtrl, state: &AppState) {
+    let now = Local::now().naive_local();
     list.delete_all_items();
     for (row, entry) in state.entries.iter().enumerate() {
         let r = row as i64;
         list.insert_item(r, &entry.alarm.name, None);
         list.set_item_text_by_column(r, 1, &entry.alarm.time_label());
         list.set_item_text_by_column(r, 2, &entry.alarm.repeat_label());
-        list.set_item_text_by_column(r, 3, state_label(entry.state));
+        list.set_item_text_by_column(r, 3, &display_state(entry, now));
+    }
+}
+
+/// Update only the State column (cheap, no rebuild) so snooze countdowns tick.
+fn update_states(list: &ListCtrl, state: &AppState) {
+    let now = Local::now().naive_local();
+    for (row, entry) in state.entries.iter().enumerate() {
+        list.set_item_text_by_column(row as i64, 3, &display_state(entry, now));
+    }
+}
+
+/// Text for the State column, including a live snooze countdown.
+fn display_state(entry: &Entry, now: NaiveDateTime) -> String {
+    match entry.state {
+        State::Running => match entry.snooze_until {
+            Some(su) => {
+                let secs = (su - now).num_seconds().max(0);
+                format!("Snoozed {}:{:02}", secs / 60, secs % 60)
+            }
+            None => "Running".to_string(),
+        },
+        State::Paused => "Paused".to_string(),
+        State::Stopped => "Stopped".to_string(),
     }
 }
 
@@ -421,6 +603,11 @@ fn set_tray(taskbar: &TaskBarIcon, icon: &Bitmap, state: &AppState) {
     let n = state.running();
     let word = if n == 1 { "alarm" } else { "alarms" };
     taskbar.set_icon(icon, &format!("chalarmo, {n} {word} running"));
+}
+
+/// Persist an entry's definition + run state to its `.alrm` file.
+fn persist(entry: &Entry) {
+    let _ = alarm::write_entry(&entry.path, &entry.alarm, &entry.runtime());
 }
 
 fn set_state(
@@ -438,6 +625,22 @@ fn set_state(
             return;
         };
         entry.state = new;
+        let now = Local::now().naive_local();
+        match new {
+            State::Running => {
+                entry.pause_target = None;
+                entry.snooze_until = None;
+            }
+            State::Paused => {
+                entry.pause_target = scheduler::next_fire_after(&entry.alarm, now);
+                entry.snooze_until = None;
+            }
+            State::Stopped => {
+                entry.pause_target = None;
+                entry.snooze_until = None;
+            }
+        }
+        persist(entry);
         entry.alarm.name.clone()
     };
     refresh(list, &state.borrow());
@@ -455,7 +658,6 @@ fn edit(
     icon: &Bitmap,
     i: usize,
 ) {
-    // Clone out what the dialog needs; hold no borrow across the modal.
     let Some((path, alarm, dir)) = ({
         let s = state.borrow();
         s.entries
@@ -465,15 +667,14 @@ fn edit(
         return;
     };
 
-    if let Some((new_path, new_alarm)) =
-        alarm_dialog::show(frame, &dir, Some((&path, &alarm)))
-    {
+    if let Some((new_path, new_alarm)) = alarm_dialog::show(frame, &dir, Some((&path, &alarm))) {
         let mut s = state.borrow_mut();
         if let Some(e) = s.entries.get_mut(i) {
             e.alarm = new_alarm;
             e.path = new_path;
             e.last_fired = None; // let the edited alarm fire fresh
             e.snooze_until = None;
+            persist(e);
         }
     }
     refresh(list, &state.borrow());
@@ -493,7 +694,7 @@ fn delete(
             return;
         }
         let entry = s.entries.remove(i);
-        let _ = std::fs::remove_file(&entry.path); // best-effort
+        let _ = std::fs::remove_file(&entry.path);
         entry.alarm.name
     };
     refresh(list, &state.borrow());
@@ -501,14 +702,6 @@ fn delete(
     #[cfg(feature = "speech")]
     speech::announce(&format!("{name} deleted"), true);
     let _ = name;
-}
-
-fn state_label(state: State) -> &'static str {
-    match state {
-        State::Stopped => "Stopped",
-        State::Running => "Running",
-        State::Paused => "Paused",
-    }
 }
 
 /// Build a 32x32 RGBA tray icon: a small teal clock face with two hands.
@@ -533,15 +726,14 @@ fn make_tray_icon() -> Bitmap {
             let dist = (dx * dx + dy * dy).sqrt();
             if dist <= 14.0 {
                 let c = if dist >= 12.0 {
-                    [255, 255, 255, 255] // white rim
+                    [255, 255, 255, 255]
                 } else {
-                    [43, 176, 160, 255] // teal face
+                    [43, 176, 160, 255]
                 };
                 put(&mut data, x, y, c);
             }
         }
     }
-    // Hands (dark): minute pointing up, hour pointing right.
     let hand = [25, 45, 45, 255];
     for y in 7..=16 {
         put(&mut data, 15, y, hand);
