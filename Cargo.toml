@@ -14,6 +14,9 @@ wxdragon = "0.9"
 rodio = "0.20"
 # Local wall-clock time, to default the hour/minute/second pickers to "now".
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+# Update check: fetch the latest GitHub release (small, blocking, rustls TLS).
+ureq = { version = "2", features = ["json"] }
+serde_json = "1"
 
 [features]
 # Screen-reader / TTS output via PRISM. Off by default so the project builds

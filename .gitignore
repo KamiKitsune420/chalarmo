@@ -4,6 +4,9 @@
 # Downloaded PRISM SDK (fetched per-machine from the releases page, not vendored)
 /vendor/
 
+# Release staging output
+/dist/
+
 # Backups / editor cruft
 **/*.rs.bk
 *.pdb

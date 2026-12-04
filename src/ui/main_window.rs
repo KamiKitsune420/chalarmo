@@ -13,6 +13,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc::Receiver;
 
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime};
 use wxdragon::bitmap::Bitmap;
@@ -21,6 +22,8 @@ use wxdragon::timer::Timer;
 use wxdragon::widgets::{TaskBarIcon, TaskBarIconType};
 
 use crate::alarm::{Alarm, Repeat, RuntimeState, State};
+use crate::settings::Settings;
+use crate::updater::UpdateInfo;
 use crate::{alarm, scheduler, sounds};
 
 use super::alarm_dialog;
@@ -38,6 +41,7 @@ const ID_EDIT: i32 = 1014;
 const ID_DELETE: i32 = 1013;
 const ID_TRAY_OPEN: i32 = 1020;
 const ID_TRAY_QUIT: i32 = 1021;
+const ID_SETTINGS: i32 = 1030;
 
 const SNOOZE_MINUTES: i64 = 5;
 
@@ -68,6 +72,10 @@ struct AppState {
     entries: Vec<Entry>,
     /// True while an alarm dialog is ringing, so the timer doesn't re-fire.
     firing: bool,
+    settings: Settings,
+    /// Background update check; polled by the timer. Consumed once.
+    update_rx: Option<Receiver<Option<UpdateInfo>>>,
+    update_shown: bool,
 }
 
 impl AppState {
@@ -85,7 +93,12 @@ enum RingOutcome {
 }
 
 /// Run the GUI event loop. `initial` is what was loaded from disk, with state.
-pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm, RuntimeState)>) {
+pub fn run(
+    dir: PathBuf,
+    initial: Vec<(PathBuf, Alarm, RuntimeState)>,
+    settings: Settings,
+    update_rx: Option<Receiver<Option<UpdateInfo>>>,
+) {
     let _ = wxdragon::main(move |_| {
         SystemOptions::set_option_by_int("msw.no-manifest-check", 1);
 
@@ -143,6 +156,9 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm, RuntimeState)>) {
             dir,
             entries,
             firing: false,
+            settings,
+            update_rx,
+            update_shown: false,
         }));
         refresh(&list, &state.borrow());
 
@@ -185,10 +201,13 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm, RuntimeState)>) {
         }
 
         // --- Menu bar: File > New Alarm (Ctrl+N), Exit -----------------------
+        // Note: no Alt+F4 accelerator on Exit, so Alt+F4 is a normal window
+        // close that obeys the close-to-tray setting (default: hide to tray).
         let file_menu = Menu::builder()
             .append_item(ID_NEW, "&New Alarm\tCtrl+N", "Create a new alarm")
+            .append_item(ID_SETTINGS, "&Settings...", "Change chalarmo settings")
             .append_separator()
-            .append_item(ID_EXIT, "E&xit\tAlt+F4", "Exit chalarmo")
+            .append_item(ID_EXIT, "E&xit", "Exit chalarmo")
             .build();
         let menu_bar = MenuBar::builder().append(file_menu, "&File").build();
         frame.set_menu_bar(menu_bar);
@@ -219,6 +238,14 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm, RuntimeState)>) {
                         }
                         refresh(&list, &state.borrow());
                         set_tray(&taskbar, &icon, &state.borrow());
+                    }
+                }
+                ID_SETTINGS => {
+                    let current = state.borrow().settings;
+                    if let Some(updated) = show_settings_dialog(&frame, current) {
+                        let mut s = state.borrow_mut();
+                        s.settings = updated;
+                        s.settings.save();
                     }
                 }
                 ID_EXIT => frame.close(true),
@@ -295,9 +322,10 @@ pub fn run(dir: PathBuf, initial: Vec<(PathBuf, Alarm, RuntimeState)>) {
             let state = state.clone();
             let taskbar = taskbar.clone();
             frame.on_close(move |evt| {
+                let close_to_tray = state.borrow().settings.close_to_tray;
                 if let wxdragon::WindowEventData::General(event) = &evt {
-                    if event.can_veto() {
-                        frame.show(false); // hide to tray
+                    if event.can_veto() && close_to_tray {
+                        frame.show(false); // hide to tray (default for X / Alt+F4)
                         event.veto();
                         return;
                     }
@@ -400,6 +428,30 @@ fn tick(
     icon: &Bitmap,
 ) {
     update_states(list, &state.borrow()); // live snooze countdowns
+
+    // Show the update window once, when the background check reports a newer
+    // release.
+    let update = {
+        let mut s = state.borrow_mut();
+        if s.update_shown {
+            None
+        } else {
+            match s.update_rx.as_ref().map(|rx| rx.try_recv()) {
+                Some(Ok(info)) => {
+                    s.update_shown = true;
+                    info
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    s.update_shown = true;
+                    None
+                }
+                _ => None, // still waiting, or no check running
+            }
+        }
+    };
+    if let Some(info) = update {
+        show_update_dialog(frame, &info);
+    }
 
     let due = {
         let s = state.borrow();
@@ -560,6 +612,125 @@ fn prompt_choice(
     dlg.destroy();
     let result = *choice.borrow();
     result
+}
+
+/// The "a new update is ready" window: version info, read-only release notes,
+/// and a Download button that opens the release in the browser.
+fn show_update_dialog(frame: &Frame, info: &UpdateInfo) {
+    let dlg = Dialog::builder(frame, "Update available")
+        .with_style(DialogStyle::DefaultDialogStyle | DialogStyle::ResizeBorder)
+        .with_size(480, 380)
+        .build();
+    let p = Panel::builder(&dlg).build();
+    let col = BoxSizer::builder(Orientation::Vertical).build();
+
+    let head = StaticText::builder(&p)
+        .with_label(&format!(
+            "A new update is ready to be downloaded!\n\nYour version: {}\nNewest version: {}",
+            info.current, info.latest
+        ))
+        .build();
+    col.add(&head, 0, SizerFlag::All, 12);
+
+    let notes = TextCtrl::builder(&p)
+        .with_style(TextCtrlStyle::MultiLine | TextCtrlStyle::ReadOnly)
+        .build();
+    notes.set_value(&info.notes);
+    notes.set_accessibility_label("Release notes");
+    col.add(&notes, 1, SizerFlag::Expand | SizerFlag::All, 10);
+
+    let row = BoxSizer::builder(Orientation::Horizontal).build();
+    let download = Button::builder(&p).with_label("Download").build();
+    download.set_accessibility_label("Download update");
+    {
+        let url = info.url.clone();
+        let dlg = dlg;
+        download.on_click(move |_| {
+            if !url.is_empty() {
+                let _ = std::process::Command::new("explorer").arg(&url).spawn();
+            }
+            dlg.end_modal(wxdragon::id::ID_OK);
+        });
+    }
+    let close = Button::builder(&p).with_label("Close").build();
+    close.set_accessibility_label("Close");
+    {
+        let dlg = dlg;
+        close.on_click(move |_| {
+            dlg.end_modal(wxdragon::id::ID_OK);
+        });
+    }
+    row.add(&download, 1, SizerFlag::Expand | SizerFlag::All, 6);
+    row.add(&close, 1, SizerFlag::Expand | SizerFlag::All, 6);
+    col.add_sizer(&row, 0, SizerFlag::Expand | SizerFlag::All, 8);
+
+    p.set_sizer(col, true);
+    dlg.show_modal();
+    dlg.destroy();
+}
+
+/// The Settings dialog. Returns the updated settings if the user clicks OK.
+fn show_settings_dialog(frame: &Frame, current: Settings) -> Option<Settings> {
+    let dlg = Dialog::builder(frame, "Settings").with_size(420, 220).build();
+    let p = Panel::builder(&dlg).build();
+    let col = BoxSizer::builder(Orientation::Vertical).build();
+
+    let tray = Rc::new(RefCell::new(current.close_to_tray));
+    let tray_cb = CheckBox::builder(&p)
+        .with_label("Minimize to tray when closing (otherwise exit)")
+        .build();
+    tray_cb.set_value(current.close_to_tray);
+    tray_cb.set_accessibility_label("Minimize to tray when closing");
+    {
+        let tray = tray.clone();
+        tray_cb.on_toggled(move |e| *tray.borrow_mut() = e.is_checked());
+    }
+    col.add(&tray_cb, 0, SizerFlag::All, 10);
+
+    let updates = Rc::new(RefCell::new(current.check_updates));
+    let upd_cb = CheckBox::builder(&p)
+        .with_label("Check for updates at startup")
+        .build();
+    upd_cb.set_value(current.check_updates);
+    upd_cb.set_accessibility_label("Check for updates at startup");
+    {
+        let updates = updates.clone();
+        upd_cb.on_toggled(move |e| *updates.borrow_mut() = e.is_checked());
+    }
+    col.add(&upd_cb, 0, SizerFlag::All, 10);
+
+    let result: Rc<RefCell<Option<Settings>>> = Rc::new(RefCell::new(None));
+    let row = BoxSizer::builder(Orientation::Horizontal).build();
+    let ok = Button::builder(&p).with_label("OK").build();
+    ok.set_accessibility_label("Save settings");
+    {
+        let result = result.clone();
+        let dlg = dlg;
+        ok.on_click(move |_| {
+            *result.borrow_mut() = Some(Settings {
+                close_to_tray: *tray.borrow(),
+                check_updates: *updates.borrow(),
+            });
+            dlg.end_modal(wxdragon::id::ID_OK);
+        });
+    }
+    let cancel = Button::builder(&p).with_label("Cancel").build();
+    cancel.set_accessibility_label("Cancel");
+    {
+        let dlg = dlg;
+        cancel.on_click(move |_| {
+            dlg.end_modal(wxdragon::id::ID_OK);
+        });
+    }
+    row.add(&ok, 1, SizerFlag::Expand | SizerFlag::All, 6);
+    row.add(&cancel, 1, SizerFlag::Expand | SizerFlag::All, 6);
+    col.add_sizer(&row, 0, SizerFlag::Expand | SizerFlag::All, 8);
+
+    p.set_sizer(col, true);
+    dlg.show_modal();
+    dlg.destroy();
+    let out = result.borrow_mut().take();
+    out
 }
 
 /// Rebuild all rows from state.

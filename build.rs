@@ -43,9 +43,15 @@ fn main() {
     let lib_dir = sdk.join("lib");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
 
-    // Link the PRISM library. TODO: confirm the exact library name once the
-    // SDK is extracted (e.g. `prism` -> prism.lib, or a differently named .lib).
+    // Link the PRISM import library (prism.lib -> prism.dll).
     println!("cargo:rustc-link-lib=prism");
+
+    // Delay-load prism.dll so it isn't resolved at process start. That lets the
+    // program call SetDllDirectory("libs") before the first PRISM call, so the
+    // shipped DLLs can live in a `libs/` folder next to the exe (not strewn
+    // beside it). prism.dll's own dependencies resolve via the same search path.
+    println!("cargo:rustc-link-arg=/DELAYLOAD:prism.dll");
+    println!("cargo:rustc-link-lib=delayimp");
 
     // Delay-loading: PRISM's screen-reader backends import vendor DLLs that are
     // not present on every machine (e.g. a controller client that only exists
