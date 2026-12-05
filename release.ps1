@@ -104,13 +104,18 @@ if ($NoUpload) { Write-Host "-NoUpload: skipping GitHub release." -ForegroundCol
 
 $notes = Join-Path $root "docs\CHANGELOG.md"
 Write-Host "Publishing GitHub release $tag ..." -ForegroundColor Cyan
+# gh writes progress/notices to stderr; don't let that abort under -Stop, so the
+# "already exists" fallback below can run. Check exit codes explicitly.
+$ErrorActionPreference = "Continue"
 if (Test-Path $notes) {
     & gh release create $tag $zip --title "chalarmo $tag" --notes-file $notes
 } else {
     & gh release create $tag $zip --title "chalarmo $tag" --generate-notes
 }
 if ($LASTEXITCODE -ne 0) {
-    Write-Host "Release may already exist; uploading the asset instead..." -ForegroundColor Yellow
+    Write-Host "Release $tag already exists; updating its asset and notes..." -ForegroundColor Yellow
     & gh release upload $tag $zip --clobber
+    if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+    if (Test-Path $notes) { & gh release edit $tag --notes-file $notes | Out-Null }
 }
 Write-Host "Done." -ForegroundColor Green
