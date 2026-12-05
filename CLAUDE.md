@@ -33,7 +33,9 @@ src/
     alarm_dialog.rs  create + edit alarm window
 assets/sounds/    alrm01/alrm02 (alarm), alrmset (set), error  (all embedded)
 assets/chalarmo.manifest   Common Controls v6 (embedded via build.rs)
-docs/CHANGELOG.md
+docs/             readme.txt (the user manual, by ALS-softwhere) + changelog.txt;
+                  these .txt files ship in the release and changelog.txt is the
+                  release-notes source
 ```
 
 ## Build & run

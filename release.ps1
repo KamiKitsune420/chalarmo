@@ -85,10 +85,9 @@ New-Item -ItemType Directory -Force (Join-Path $stage "docs") | Out-Null
 
 Copy-Item (Join-Path $root "target\release\chalarmo.exe") $stage -Force
 Copy-Item (Join-Path $prismSdk "bin\*.dll") (Join-Path $stage "libs") -Force
-foreach ($d in @("README.md", "LICENSE")) {
-    Copy-Item (Join-Path $root $d) (Join-Path $stage "docs") -Force
-}
-Copy-Item (Join-Path $root "docs\*") (Join-Path $stage "docs") -Force -ErrorAction SilentlyContinue
+# Ship the docs/ text files (readme.txt, changelog.txt) plus the license.
+Copy-Item (Join-Path $root "docs\*") (Join-Path $stage "docs") -Force
+Copy-Item (Join-Path $root "LICENSE") (Join-Path $stage "docs") -Force
 
 Write-Host "Staged:" -ForegroundColor Cyan
 Get-ChildItem $stage -Recurse -File | ForEach-Object { "  " + $_.FullName.Replace("$stage\", "") }
@@ -102,7 +101,7 @@ Write-Host "Zipped -> $zip" -ForegroundColor Green
 # --- 5. Upload -------------------------------------------------------------
 if ($NoUpload) { Write-Host "-NoUpload: skipping GitHub release." -ForegroundColor Yellow; return }
 
-$notes = Join-Path $root "docs\CHANGELOG.md"
+$notes = Join-Path $root "docs\changelog.txt"
 Write-Host "Publishing GitHub release $tag ..." -ForegroundColor Cyan
 # gh writes progress/notices to stderr; don't let that abort under -Stop, so the
 # "already exists" fallback below can run. Check exit codes explicitly.
