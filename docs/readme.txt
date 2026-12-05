@@ -6,24 +6,19 @@ Headings will be stated by a number (#) sign. A subheading will have two of them
 
 #Table of contents
 1. chalarmo, what is it?
-2. installing and running
-3. overview and how to use
-3.1. the main window
-3.2. the alarm creation window
-3.3. starting, stopping, pausing, editing, and deleting an alarm
-3.4. when an alarm goes off
-3.5. the system tray
-4. settings
-5. updates
-6. accessibility
-7. credits
+2. overview and how to use
+2.1. the main window
+2.2. the alarm creation window
+2.3. starting, stopping, pausing, editing, and deleting an alarm
+2.4. when an alarm goes off
+2.5. the system tray
+3. settings
+4. updates
+5. accessibility
+6. credits
 
 #chalarmo, what is it?
 Chalarmo is a small, fast app that was made to quickly create and manage alarms on your computer. It was also a coding experiment of mine, as well.
-
-#installing and running
-Chalarmo doesn't need installing. Download the zip from the releases page, extract it anywhere you like, and run chalarmo.exe.
-Keep chalarmo.exe together with the libs folder that sits next to it; that's where chalarmo keeps the libraries it needs to make sound and to talk. Your alarms are saved in an "alarms" folder, and your settings in settings.cfg, both created right next to the program. That means chalarmo is portable: move the whole folder wherever you like and your alarms come with it.
 
 #overview and how to use
 Luckily, this program is very self-explanatory. This readme isn't even needed, but it's nice to have.
