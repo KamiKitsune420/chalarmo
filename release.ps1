@@ -63,8 +63,18 @@ cargo build --release --features speech
 "@
 $tmp = Join-Path $env:TEMP "chalarmo_release_$PID.bat"
 Set-Content -Path $tmp -Value $bat -Encoding ascii
-try { & cmd /c $tmp; if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" } }
-finally { Remove-Item $tmp -ErrorAction SilentlyContinue }
+# cargo writes progress to stderr; don't let that abort us under -Stop. Check
+# the real exit code instead.
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & cmd /c $tmp
+    $code = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $prevEap
+    Remove-Item $tmp -ErrorAction SilentlyContinue
+}
+if ($code -ne 0) { throw "cargo build failed ($code)" }
 
 # --- 3. Stage --------------------------------------------------------------
 $dist = Join-Path $root "dist"
